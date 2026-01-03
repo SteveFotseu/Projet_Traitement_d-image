@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Carte de Production du Cameroun</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        html, body, #map { height: 100%; width: 100%; margin: 0; padding: 0; font-family: sans-serif; }
+        .filter-container {
+            position: absolute;
+            top: 70px;
+            right: 10px;
+            z-index: 1000;
+            background: white;
+            padding: 10px;
+            border-radius: 5px;
+            box-shadow: 0 0 15px rgba(0,0,0,0.2);
+            max-width: 250px;
+        }
+        .filter-container div { margin-bottom: 5px; }
+        .filter-container label { font-weight: bold; margin-bottom: 3px; display: block; }
+        .filter-container select, .filter-container input { width: calc(100% - 12px); }
+        .map-title {
+            position: absolute;
+            top: 10px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000;
+            background: white;
+            padding: 10px 20px;
+            border-radius: 5px;
+            box-shadow: 0 0 15px rgba(0,0,0,0.2);
+            margin: 0;
+            font-size: 1.5em;
+            color: #333;
+            white-space: nowrap;
+        }
+        .modal { display: none; position: fixed; z-index: 2000; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.4); }
+        .modal-content { background-color: #fefefe; margin: 10% auto; padding: 20px; border: 1px solid #888; width: 80%; max-width: 800px; border-radius: 10px; }
+        .close-button { color: #aaa; float: right; font-size: 28px; font-weight: bold; cursor: pointer; }
+        .popup-compare-btn { margin-top: 8px; padding: 5px 10px; cursor: pointer; }
+        .legend {
+            padding: 6px 8px;
+            font: 14px/16px Arial, Helvetica, sans-serif;
+            background: white;
+            background: rgba(255,255,255,0.8);
+            box-shadow: 0 0 15px rgba(0,0,0,0.2);
+            border-radius: 5px;
+            line-height: 18px;
+            color: #555;
+        }
+        .legend i {
+            width: 18px;
+            height: 18px;
+            float: left;
+            margin-right: 8px;
+            opacity: 1;
+        }
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+    <h1 class="map-title">Carte de Production du Cameroun</h1>
+    <div class="filter-container">
+        <div class="admin-level-toggle">
+            <label>Niveau Administratif:</label>
+            <input type="radio" id="level-regions" name="admin_level" value="regions" checked>
+            <label for="level-regions">Régions</label>
+            <input type="radio" id="level-departments" name="admin_level" value="departments">
+            <label for="level-departments">Dép.</label>
+            <input type="radio" id="level-communes" name="admin_level" value="communes">
+            <label for="level-communes">Communes</label>
+        </div>
+        <hr>
+        <div>
+            <label for="filiere-filter">Filière:</label>
+            <select id="filiere-filter">
+                <option value="all">Toutes</option>
+            </select>
+        </div>
+        <div>
+            <label for="produit-filter">Produit:</label>
+            <select id="produit-filter">
+                <option value="all">Tous</option>
+            </select>
+        </div>
+        <div>
+            <label for="zone-filter">Zone:</label>
+            <select id="zone-filter">
+                <option value="all">Toutes</option>
+            </select>
+        </div>
+        <hr>
+        <div>
+            <label for="search-input">Rechercher:</label>
+            <input type="text" id="search-input" placeholder="Nom de la zone...">
+            <button id="search-button">OK</button>
+        </div>
+    </div>
+
+    <div id="comparison-modal" class="modal">
+        <div class="modal-content">
+            <span class="close-button">&times;</span>
+            <h2 id="chart-title">Comparaison de la Production</h2>
+            <div style="height: 400px;"><canvas id="comparison-chart"></canvas></div>
+        </div>
+    </div>
+
+    <script>
+        // --- Setup ---
+        const cameroonBounds = L.latLngBounds([[1.6, 8.4], [13.0, 16.5]]);
+        const map = L.map('map', { maxBounds: cameroonBounds, minZoom: 6 }).setView([6.5, 12.5], 6);
+        map.fitBounds(cameroonBounds);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap' }).addTo(map);
+
+        // --- Legend ---
+        const legend = L.control({position: 'bottomright'});
+        legend.onAdd = function (map) {
+            const div = L.DomUtil.create('div', 'info legend');
+            const filieres = ['Agriculture', 'Élevage', 'Pêche'];
+            let labels = ['<strong>Légende</strong>'];
+
+            filieres.forEach(filiere => {
+                labels.push(
+                    '<i style="background:' + getColor(filiere) + '"></i> ' +
+                    filiere
+                );
+            });
+
+            div.innerHTML = labels.join('<br>');
+            return div;
+        };
+        legend.addTo(map);
+
+        const filiereFilter = document.getElementById('filiere-filter');
+        const produitFilter = document.getElementById('produit-filter');
+        const zoneFilter = document.getElementById('zone-filter');
+        const searchInput = document.getElementById('search-input');
+        const searchButton = document.getElementById('search-button');
+        const modal = document.getElementById('comparison-modal');
+        const closeModalButton = document.querySelector('.close-button');
+        const chartTitle = document.getElementById('chart-title');
+
+        let allData = null; // This will hold the full dataset for the current admin level
+        let filteredData = null; // This will hold the data currently displayed on the map
+        let geoJsonLayer = null;
+        let comparisonChart = null;
+        let currentAdminLevel = 'regions';
+        let fullDatasetForFilters = null;
+
+        // --- Functions ---
+        function aggregateGeojsonByZone(raw) {
+            if (!raw || !raw.features) return raw;
+
+            const byName = new Map();
+
+            for (const f of raw.features) {
+                const props = f.properties || {};
+                const name = props.name;
+                if (!name) continue;
+
+                const filiere = props.filiere;
+                const product = props.product;
+                const tonnes = typeof props.tonnes === 'number' ? props.tonnes : Number(props.tonnes);
+                const safeTonnes = Number.isFinite(tonnes) ? tonnes : 0;
+
+                let agg = byName.get(name);
+                if (!agg) {
+                    agg = {
+                        name,
+                        geometry: f.geometry,
+                        total_tonnes: 0,
+                        filieresSet: new Set(),
+                        productTonnes: new Map(),
+                        filiereTonnes: new Map(),
+                        productTonnesByFiliere: new Map(),
+                    };
+                    byName.set(name, agg);
+                }
+
+                if (!agg.geometry && f.geometry) agg.geometry = f.geometry;
+                agg.total_tonnes += safeTonnes;
+
+                if (filiere) {
+                    agg.filieresSet.add(filiere);
+                    agg.filiereTonnes.set(filiere, (agg.filiereTonnes.get(filiere) || 0) + safeTonnes);
+                }
+                if (product) {
+                    agg.productTonnes.set(product, (agg.productTonnes.get(product) || 0) + safeTonnes);
+
+                    if (filiere) {
+                        let prodMap = agg.productTonnesByFiliere.get(filiere);
+                        if (!prodMap) {
+                            prodMap = new Map();
+                            agg.productTonnesByFiliere.set(filiere, prodMap);
+                        }
+                        prodMap.set(product, (prodMap.get(product) || 0) + safeTonnes);
+                    }
+                }
+            }
+
+            const features = [];
+            for (const agg of byName.values()) {
+                const filieres = [...agg.filieresSet].sort();
+                const products = [...agg.productTonnes.entries()]
+                    .sort((a, b) => b[1] - a[1])
+                    .map(([p]) => p);
+
+                const products_by_filiere = {};
+                for (const [fil, prodMap] of agg.productTonnesByFiliere.entries()) {
+                    products_by_filiere[fil] = [...prodMap.entries()]
+                        .sort((a, b) => b[1] - a[1])
+                        .map(([p]) => p);
+                }
+
+                let dominant_filiere = null;
+                let max = -Infinity;
+                for (const [fil, t] of agg.filiereTonnes.entries()) {
+                    if (t > max) {
+                        max = t;
+                        dominant_filiere = fil;
+                    }
+                }
+
+                features.push({
+                    type: 'Feature',
+                    geometry: agg.geometry,
+                    properties: {
+                        name: agg.name,
+                        total_tonnes: agg.total_tonnes,
+                        filieres,
+                        products,
+                        products_by_filiere,
+                        dominant_filiere,
+                    }
+                });
+            }
+
+            return { type: 'FeatureCollection', features };
+        }
+
+        async function fetchData(level, filiere = 'all') {
+            try {
+                let url = `http://127.0.0.1:5000/api/${level}`;
+                if (filiere && filiere !== 'all') {
+                    url += `?filiere=${filiere}`;
+                }
+                const response = await fetch(url);
+                if (!response.ok) throw new Error(`Network response error for ${level}`);
+                const raw = await response.json();
+                return aggregateGeojsonByZone(raw);
+            } catch (error) {
+                console.error("Fetch Error:", error);
+                alert(`Impossible de charger les données pour ${level}. Le backend est-il en cours d'exécution?`);
+                return null;
+            }
+        }
+        
+        function populateFilters(data) {
+            if (!data || !data.features) return;
+
+            const filiereSet = new Set();
+            const produitSet = new Set();
+            const zoneSet = new Set();
+
+            data.features.forEach(f => {
+                if (f.properties.filieres) {
+                    f.properties.filieres.forEach(fil => filiereSet.add(fil));
+                }
+                if (f.properties.products) {
+                    f.properties.products.forEach(prod => produitSet.add(prod));
+                }
+                zoneSet.add(f.properties.name);
+            });
+
+            filiereFilter.innerHTML = '<option value="all">Toutes</option>';
+            produitFilter.innerHTML = '<option value="all">Tous</option>';
+            zoneFilter.innerHTML = '<option value="all">Toutes</option>';
+
+            [...filiereSet].sort().forEach(f => filiereFilter.add(new Option(f, f)));
+            [...produitSet].sort().forEach(p => produitFilter.add(new Option(p, p)));
+            [...zoneSet].sort().forEach(z => zoneFilter.add(new Option(z, z)));
+        }
+
+        function updateProduitFilter() {
+            const selectedFiliere = filiereFilter.value;
+            const previousSelectedProduit = produitFilter.value;
+            produitFilter.innerHTML = '<option value="all">Tous</option>';
+
+            if (!fullDatasetForFilters || !fullDatasetForFilters.features) return;
+
+            const produitsToShow = new Set();
+            fullDatasetForFilters.features.forEach(f => {
+                const props = f.properties || {};
+                if (selectedFiliere === 'all') {
+                    if (props.products) props.products.forEach(p => produitsToShow.add(p));
+                    return;
+                }
+
+                if (props.products_by_filiere && props.products_by_filiere[selectedFiliere]) {
+                    props.products_by_filiere[selectedFiliere].forEach(p => produitsToShow.add(p));
+                }
+            });
+
+            [...produitsToShow].sort().forEach(p => produitFilter.add(new Option(p, p)));
+
+            if (previousSelectedProduit !== 'all' && produitsToShow.has(previousSelectedProduit)) {
+                produitFilter.value = previousSelectedProduit;
+            } else {
+                produitFilter.value = 'all';
+            }
+        }
+
+        function getColor(filiere) {
+            if (!filiere) return 'transparent';
+            switch (filiere.trim()) {
+                case 'Agriculture': return '#4daf4a';
+                case 'Élevage':     return '#e41a1c';
+                case 'Pêche':       return '#377eb8';
+                default:            return 'transparent';
+            }
+        }
+
+        function applyFiltersAndRedraw() {
+            if (geoJsonLayer) map.removeLayer(geoJsonLayer);
+            if (!allData || !allData.features) return;
+
+            const selectedProduit = produitFilter.value;
+            const selectedZone = zoneFilter.value;
+
+            const filteredFeatures = allData.features.filter(feature => {
+                const produitMatch = selectedProduit === 'all' || (feature.properties.products && feature.properties.products.includes(selectedProduit));
+                const zoneMatch = selectedZone === 'all' || feature.properties.name === selectedZone;
+                return produitMatch && zoneMatch;
+            });
+            
+            geoJsonLayer = L.geoJson({ type: 'FeatureCollection', features: filteredFeatures }, {
+                style: function(feature) {
+                    const color = getColor(feature.properties.dominant_filiere);
+                    return {
+                        fillColor: color,
+                        weight: 2,
+                        opacity: 1,
+                        color: 'white',
+                        dashArray: '3',
+                        fillOpacity: color !== 'transparent' ? 0.7 : 0,
+                    };
+                },
+                onEachFeature: (feature, layer) => {
+                    const props = feature.properties;
+                    let popupContent = `<b>${props.name || 'N/A'}</b><br>`;
+                    popupContent += `Production totale: ${props.total_tonnes ? Math.round(props.total_tonnes).toLocaleString() + ' tonnes' : 'N/A'}<br><hr>`;
+                    popupContent += `<b>Filières:</b> ${props.filieres ? props.filieres.join(', ') : 'N/A'}<br>`;
+                    popupContent += `<b>Top Produits:</b> ${props.products ? props.products.slice(0, 5).join(', ') : 'N/A'}` + (props.products && props.products.length > 5 ? '...' : '');
+                    popupContent += `<br><br><button class="popup-compare-btn" data-zone="${props.name}">Comparer cette Zone</button>`;
+                    layer.bindPopup(popupContent);
+                }
+            }).addTo(map);
+
+            if (filteredFeatures.length > 0) {
+                map.fitBounds(geoJsonLayer.getBounds());
+            }
+        }
+
+        function searchZone() {
+            const searchTerm = searchInput.value.toLowerCase();
+            if (!searchTerm) return;
+            const searchData = fullDatasetForFilters ? fullDatasetForFilters.features : [];
+            const foundFeature = searchData.find(f => f.properties.name.toLowerCase().includes(searchTerm));
+            if (foundFeature) {
+                map.flyToBounds(L.geoJson(foundFeature).getBounds(), { maxZoom: 9 });
+            } else {
+                alert(`Aucune zone trouvée avec ce nom.`);
+            }
+        }
+        
+        function showComparisonChart(selectedZoneName) { 
+            const chartData = allData || fullDatasetForFilters;
+            if (!chartData) return;
+
+            const labels = chartData.features.map(f => f.properties.name);
+            const dataValues = chartData.features.map(f => f.properties.total_tonnes);
+            const backgroundColors = labels.map(label => label === selectedZoneName ? 'rgba(255, 99, 132, 0.7)' : 'rgba(54, 162, 235, 0.7)');
+            
+            let levelText = 'Région';
+            if (currentAdminLevel === 'departments') levelText = 'Département';
+            if (currentAdminLevel === 'communes') levelText = 'Commune';
+            
+            chartTitle.textContent = `Comparaison de la Production Totale par ${levelText}`;
+
+            const chartCanvas = document.getElementById('comparison-chart').getContext('2d');
+            if (comparisonChart) comparisonChart.destroy();
+            comparisonChart = new Chart(chartCanvas, {
+                type: 'bar',
+                data: { labels, datasets: [{ label: 'Production Totale (tonnes)', data: dataValues, backgroundColor: backgroundColors }] },
+                options: { scales: { y: { beginAtZero: true } }, responsive: true, maintainAspectRatio: false }
+            });
+            modal.style.display = 'block';
+        }
+
+        async function loadAndRenderData(level, forceFilterPopulation = false) {
+            currentAdminLevel = level;
+            const selectedFiliere = filiereFilter.value;
+            
+            allData = await fetchData(level, selectedFiliere);
+            
+            if (!fullDatasetForFilters || forceFilterPopulation) {
+                fullDatasetForFilters = await fetchData(level, 'all');
+                populateFilters(fullDatasetForFilters);
+                filiereFilter.value = selectedFiliere;
+            }
+            
+            updateProduitFilter();
+            applyFiltersAndRedraw();
+        }
+
+        // --- Event Listeners ---
+        document.querySelectorAll('input[name="admin_level"]').forEach(radio => {
+            radio.addEventListener('change', (e) => {
+                filiereFilter.value = 'all';
+                produitFilter.value = 'all';
+                zoneFilter.value = 'all';
+                loadAndRenderData(e.target.value, true);
+            });
+        });
+        
+        filiereFilter.addEventListener('change', () => {
+            produitFilter.value = 'all';
+            zoneFilter.value = 'all';
+            loadAndRenderData(currentAdminLevel);
+        });
+
+        produitFilter.addEventListener('change', applyFiltersAndRedraw);
+        zoneFilter.addEventListener('change', applyFiltersAndRedraw);
+
+        searchButton.addEventListener('click', searchZone);
+        searchInput.addEventListener('keypress', e => { if (e.key === 'Enter') searchZone(); });
+
+        closeModalButton.onclick = () => { modal.style.display = "none"; };
+        window.onclick = (event) => { if (event.target == modal) modal.style.display = "none"; };
+
+        map.on('popupopen', (e) => {
+            const compareBtn = e.popup._container.querySelector('.popup-compare-btn');
+            if (compareBtn) {
+                compareBtn.onclick = () => {
+                    showComparisonChart(compareBtn.getAttribute('data-zone'));
+                }
+            }
+        });
+        
+        // --- Initial Load ---
+        loadAndRenderData(currentAdminLevel, true);
+    </script>
